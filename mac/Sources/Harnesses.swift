@@ -85,6 +85,7 @@ struct HarnessesView: View {
                 if let problem { Text(problem).font(.system(size: 12)).foregroundStyle(Theme.amber) }
                 ForEach(Harness.all) { row($0) }
                 agentRow
+                ClaudeKeyCard()
             }
             .padding(24)
         }
@@ -160,6 +161,65 @@ struct HarnessesView: View {
                 .buttonStyle(PrimaryButton(compact: true))
                 .fixedSize()
             }
+        }
+    }
+
+    struct ClaudeKeyCard: View {
+        @State private var hint = AppKeychain.claudeKeyHint()
+        @State private var input = ""
+        @State private var busy = false
+        @State private var problem: String?
+
+        var body: some View {
+            Card {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("Claude for the Infinite Agent").font(.system(size: 14, weight: .semibold))
+                        Chip(text: hint == nil ? "No key" : "Key saved", color: hint == nil ? Theme.dim : Theme.green)
+                    }
+                    Text("Use Claude with the Infinite Agent window. Paste a Console API key: it stays in your Keychain and the app adds it to each Claude request, so the page never sees it. Usage bills to your Anthropic account, so give the key a monthly spend limit. Claude subscription tokens don't work here.")
+                        .font(.system(size: 12)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
+                    if let hint {
+                        HStack(spacing: 10) {
+                            Text(hint).font(.system(size: 12.5, design: .monospaced))
+                            Spacer()
+                            Button("Remove") { remove() }.buttonStyle(PrimaryButton(compact: true)).fixedSize()
+                        }
+                    } else {
+                        HStack(spacing: 10) {
+                            SecureField("sk-ant-api…", text: $input).textFieldStyle(.roundedBorder).frame(maxWidth: 420)
+                                .onSubmit(save)
+                            Button(busy ? "Checking…" : "Check and save", action: save)
+                                .buttonStyle(PrimaryButton(compact: true)).fixedSize()
+                                .disabled(busy || input.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                    }
+                    if let problem { Text(problem).font(.system(size: 11.5)).foregroundStyle(Theme.amber) }
+                }
+            }
+        }
+
+        private func save() {
+            guard !busy else { return }
+            busy = true
+            problem = nil
+            Task {
+                defer { busy = false }
+                do {
+                    try AppKeychain.saveClaudeKey(try await ClaudeKey.check(input))
+                    input = ""
+                    hint = AppKeychain.claudeKeyHint()
+                    Activity.log("Saved a Claude API key for the Infinite Agent")
+                    AgentWindow.shared.settingsChanged()
+                } catch { problem = error.localizedDescription }
+            }
+        }
+
+        private func remove() {
+            AppKeychain.deleteClaudeKey()
+            hint = nil
+            Activity.log("Removed the Claude API key")
+            AgentWindow.shared.settingsChanged()
         }
     }
 

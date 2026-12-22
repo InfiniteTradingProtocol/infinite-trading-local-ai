@@ -6,6 +6,20 @@ The current version is always the one in `mac/`, `catalog/` and `tests/`. From
 [`archive/<version>/`](archive). The 0.2.0 source was checked to rebuild its shipped
 executable exactly (normalized).
 
+## 0.9.3 — 2026-12-22
+
+### Added
+- **Claude for the Infinite Agent.** The Harnesses tab has a card for a Claude
+  Console API key. The app checks it with Anthropic, keeps it in its own
+  Keychain item, and adds it to the Agent window's Claude requests, so the page
+  never receives the key. Only Claude messages and the model list are carried.
+  The Agent window then connects Claude by itself. Claude subscription tokens
+  are refused: they only work in Anthropic's own apps.
+
+### Fixed
+- The Agent window bridge test no longer deletes every Keychain item of the
+  app, only the one it checks.
+
 ## 0.9.2 — 2026-11-12
 
 ### Changed

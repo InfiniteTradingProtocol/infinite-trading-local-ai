@@ -34,8 +34,78 @@ enum AppKeychain {
         return key
     }
 
-    static func delete(service: String) {
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+    static func delete(service: String, account: String? = nil) {
+        var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
+        if let account { query[kSecAttrAccount as String] = account }
+        SecItemDelete(query as CFDictionary)
+    }
+
+    // MARK: Claude Console API key
+    // Its own item, read only by this app when it forwards the Agent window's
+    // Claude requests: the page never receives the key.
+
+    static let claudeAccount = "Claude API key"
+
+    private static func claudeQuery(_ service: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+         kSecAttrAccount as String: claudeAccount]
+    }
+
+    /// Reads the key; macOS may ask to allow it after an update, so call it off the main thread.
+    static func claudeKey(service: String = name) -> String? {
+        var read = claudeQuery(service)
+        read[kSecReturnData as String] = true
+        var found: CFTypeRef?
+        guard SecItemCopyMatching(read as CFDictionary, &found) == errSecSuccess, let data = found as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// The last four characters shown in the app, read without the key itself.
+    static func claudeKeyHint(service: String = name) -> String? {
+        var read = claudeQuery(service)
+        read[kSecReturnAttributes as String] = true
+        var found: CFTypeRef?
+        guard SecItemCopyMatching(read as CFDictionary, &found) == errSecSuccess,
+              let attrs = found as? [String: Any] else { return nil }
+        return attrs[kSecAttrComment as String] as? String ?? "Saved"
+    }
+
+    static func saveClaudeKey(_ key: String, service: String = name) throws {
+        SecItemDelete(claudeQuery(service) as CFDictionary)
+        var add = claudeQuery(service)
+        add[kSecValueData as String] = Data(key.utf8)
+        add[kSecAttrLabel as String] = "\(service): Claude API key"
+        add[kSecAttrComment as String] = "••••" + key.suffix(4)
+        add[kSecAttrDescription as String] = "Claude Console API key used by the Infinite Agent window"
+        guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw Ollama.Failure("Couldn't save to the Keychain.") }
+    }
+
+    static func deleteClaudeKey(service: String = name) {
+        SecItemDelete(claudeQuery(service) as CFDictionary)
+    }
+}
+
+/// Checks and saves the Claude key the Agent window uses.
+enum ClaudeKey {
+    static func check(_ raw: String) async throws -> String {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.hasPrefix("sk-ant-oat") {
+            throw Ollama.Failure("Claude subscription tokens only work in Claude's own apps. Use a Console API key (sk-ant-api…).")
+        }
+        guard key.hasPrefix("sk-ant-"), key.count > 20, !key.contains(where: { $0.isWhitespace }) else {
+            throw Ollama.Failure("Paste a Claude Console API key. It starts with sk-ant-api.")
+        }
+        var request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/models?limit=1")!, timeoutInterval: 20)
+        request.setValue(key, forHTTPHeaderField: "x-api-key")
+        request.setValue(AgentBridge.anthropicVersion, forHTTPHeaderField: "anthropic-version")
+        let status: Int
+        do { status = ((try await URLSession.shared.data(for: request)).1 as? HTTPURLResponse)?.statusCode ?? 0 }
+        catch { throw Ollama.Failure("Couldn't reach Anthropic. Check your connection.") }
+        switch status {
+        case 200: return key
+        case 401, 403: throw Ollama.Failure("Anthropic rejected this key.")
+        default: throw Ollama.Failure("Anthropic answered \(status). Try again in a moment.")
+        }
     }
 }
 
@@ -51,23 +121,44 @@ enum AgentBridge {
 
     static func allowed(path: String, method: String) -> Bool { routes[path] == method }
 
-    /// Runs before the page's own scripts. Replaces fetch for Ollama addresses only.
-    static func script(defaultModel: String?) -> String {
-        let settings = (try? JSONSerialization.data(withJSONObject: ["defaultModel": defaultModel ?? ""]))
+    // Claude: the page sends this placeholder as its key and the app puts the
+    // saved key in its place. Only messages and the model list are carried.
+    static let claudePlaceholder = "ila-keychain"
+    static let anthropicVersion = "2023-06-01"
+    private static let claudeRoutes = ["v1/messages": "POST", "v1/models": "GET"]
+
+    static func claudeAllowed(path: String, method: String, query: String) -> Bool {
+        claudeRoutes[path] == method && query.range(of: #"^(\?[A-Za-z0-9_=&.-]{1,200})?$"#, options: .regularExpression) != nil
+    }
+
+    /// anthropic-version / anthropic-beta values: names, dates and commas only.
+    static func headerValue(_ v: Any?) -> String? {
+        guard let s = v as? String, !s.isEmpty,
+              s.range(of: #"^[A-Za-z0-9,_.-]{1,300}$"#, options: .regularExpression) != nil else { return nil }
+        return s
+    }
+
+    /// Runs before the page's own scripts. Replaces fetch for Ollama addresses,
+    /// and for Claude requests that carry the placeholder key.
+    static func script(defaultModel: String?, claude: Bool = false) -> String {
+        let settings = (try? JSONSerialization.data(withJSONObject: ["defaultModel": defaultModel ?? "", "claude": claude]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         return """
         (() => {
           if (!["https://www.infinitetrading.io", "https://infinitetrading.io"].includes(location.origin)) return;
           const local = /^http:\\/\\/(?:localhost|127\\.0\\.0\\.1)(?::\\d+)?\\/(api\\/[a-z]+)$/;
+          const claude = /^https:\\/\\/api\\.anthropic\\.com\\/(v1\\/[a-z]+)(\\?[^#]*)?$/;
           const post = (m) => window.webkit.messageHandlers.ilaBridge.postMessage(m);
           const open = new Map();
           const keys = new Map();
           let next = 0;
           const page = window.fetch.bind(window);
           window.__ila = Object.assign(\(settings), {
-            head(id, status) {
+            head(id, v) {
               const c = open.get(id);
-              if (c) c.resolve(new Response(c.body, { status, headers: { "Content-Type": "application/x-ndjson" } }));
+              const status = typeof v === "number" ? v : v.status;
+              const type = (typeof v === "number" ? "" : v.type) || "application/x-ndjson";
+              if (c) c.resolve(new Response(c.body, { status, headers: { "Content-Type": type } }));
             },
             push(id, text) { open.get(id)?.stream.enqueue(new TextEncoder().encode(text)); },
             masterKey() {
@@ -92,10 +183,7 @@ enum AgentBridge {
               else { try { c.stream.close(); } catch {} }
             },
           });
-          window.fetch = (input, init = {}) => {
-            const url = typeof input === "string" ? input : input.url ?? String(input);
-            const m = local.exec(url);
-            if (!m) return page(input, init);
+          const carry = (init, message) => {
             const id = ++next;
             return new Promise((resolve, reject) => {
               const cancel = () => post({ id, cancel: true });
@@ -106,8 +194,21 @@ enum AgentBridge {
                 cancel();
                 window.__ila.end(id, "Aborted");
               });
-              post({ id, path: m[1], method: init.method ?? "GET", body: typeof init.body === "string" ? init.body : "" });
+              post(Object.assign({ id, method: init.method ?? "GET", body: typeof init.body === "string" ? init.body : "" }, message));
             });
+          };
+          window.fetch = (input, init = {}) => {
+            const url = typeof input === "string" ? input : input.url ?? String(input);
+            const m = local.exec(url);
+            if (m) return carry(init, { path: m[1] });
+            const c = claude.exec(url);
+            if (c && typeof input === "string") {
+              const h = new Headers(init.headers);
+              if (h.get("x-api-key") === "\(claudePlaceholder)")
+                return carry(init, { claude: c[1], query: c[2] ?? "",
+                  version: h.get("anthropic-version") ?? "", beta: h.get("anthropic-beta") ?? "" });
+            }
+            return page(input, init);
           };
         })();
         """
@@ -128,11 +229,26 @@ final class AgentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
         window?.makeKeyAndOrderFront(nil)
     }
 
+    private var defaultModel: String?
+
+    private func bridgeScript() -> WKUserScript {
+        WKUserScript(source: AgentBridge.script(defaultModel: defaultModel, claude: AppKeychain.claudeKeyHint() != nil),
+                     injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+
+    /// After the Claude key is saved or removed, an open window picks it up.
+    func settingsChanged() {
+        guard let web else { return }
+        web.configuration.userContentController.removeAllUserScripts()
+        web.configuration.userContentController.addUserScript(bridgeScript())
+        web.reload()
+    }
+
     func prepare(defaultModel: String?) {
         guard web == nil else { return }
+        self.defaultModel = defaultModel
         let config = WKWebViewConfiguration()
-        config.userContentController.addUserScript(WKUserScript(
-            source: AgentBridge.script(defaultModel: defaultModel), injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        config.userContentController.addUserScript(bridgeScript())
         config.userContentController.add(self, name: "ilaBridge")
         let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 1180, height: 800), configuration: config)
         view.navigationDelegate = self
@@ -168,8 +284,12 @@ final class AgentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
             }
             return
         }
-        let path = m["path"] as? String ?? ""
         let method = m["method"] as? String ?? ""
+        if let route = m["claude"] as? String {
+            claude(id: id, route: route, method: method, message: m)
+            return
+        }
+        let path = m["path"] as? String ?? ""
         guard AgentBridge.allowed(path: path, method: method) else {
             reply("end", id, "This request isn't allowed.")
             return
@@ -188,6 +308,56 @@ final class AgentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
                 self?.reply("end", id, nil)
             } catch {
                 if !Task.isCancelled { self?.reply("end", id, "Couldn't reach Ollama.") }
+            }
+            self?.requests[id] = nil
+        }
+    }
+
+    /// A Claude request from the page, sent with the key from the Keychain.
+    private func claude(id: Int, route: String, method: String, message m: [String: Any]) {
+        let query = m["query"] as? String ?? ""
+        guard AgentBridge.claudeAllowed(path: route, method: method, query: query),
+              let url = URL(string: "https://api.anthropic.com/\(route)\(query)") else {
+            reply("end", id, "This request isn't allowed.")
+            return
+        }
+        var request = URLRequest(url: url, timeoutInterval: 900)
+        request.httpMethod = method
+        request.setValue(AgentBridge.headerValue(m["version"]) ?? AgentBridge.anthropicVersion, forHTTPHeaderField: "anthropic-version")
+        if let beta = AgentBridge.headerValue(m["beta"]) { request.setValue(beta, forHTTPHeaderField: "anthropic-beta") }
+        if method == "POST", let body = m["body"] as? String, !body.isEmpty {
+            request.httpBody = Data(body.utf8)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let prepared = request
+        requests[id] = Task { [weak self] in
+            var request = prepared
+            // Off the main thread: this waits for the user if macOS shows a prompt.
+            guard let key = await Task.detached(operation: { AppKeychain.claudeKey() }).value else {
+                self?.reply("end", id, "No Claude key is saved in Infinite Agent Manager.")
+                self?.requests[id] = nil
+                return
+            }
+            request.setValue(key, forHTTPHeaderField: "x-api-key")
+            do {
+                let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                let http = response as? HTTPURLResponse
+                await self?.call("head", id, ["status": http?.statusCode ?? 500,
+                                              "type": http?.value(forHTTPHeaderField: "Content-Type") ?? "application/json"])
+                // Byte by byte up to each newline: server-sent events need their blank lines,
+                // which `lines` drops, and a character never splits across two pushes.
+                var line = Data()
+                for try await byte in bytes {
+                    line.append(byte)
+                    if byte == 0x0A {
+                        await self?.call("push", id, String(decoding: line, as: UTF8.self))
+                        line.removeAll(keepingCapacity: true)
+                    }
+                }
+                if !line.isEmpty { await self?.call("push", id, String(decoding: line, as: UTF8.self)) }
+                self?.reply("end", id, nil)
+            } catch {
+                if !Task.isCancelled { self?.reply("end", id, "Couldn't reach Claude.") }
             }
             self?.requests[id] = nil
         }
